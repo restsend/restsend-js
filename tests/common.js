@@ -10,7 +10,7 @@ assert(server, 'VITE_API_SERVER is not set in .env.development')
 export async function waitUntil(fn, timeout) {
     let start = Date.now()
     while (true) {
-        if (fn()) {
+        if (await fn()) {
             return true
         }
         if (Date.now() - start > timeout) {

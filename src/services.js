@@ -72,10 +72,13 @@ export default class ServicesApi {
     }
 
     // Get chat list
-    async getChatList(updatedAt, limit, category) {
+    async getChatList(updatedAt, limit, category, lastRemovedAt) {
         const params = { updatedAt, limit }
         if (category) {
             params.category = category
+        }
+        if (lastRemovedAt) {
+            params.lastRemovedAt = lastRemovedAt
         }
         return await this.backend.post(`${this.endpoint}/api/chat/list`, params)
     }

@@ -242,6 +242,22 @@ export class ClientStore {
     }
 
     /**
+     * Remove a conversation locally (e.g. soft-deleted on the server or on
+     * another device), also clears its cached messages
+     * @param {String} topicId
+     */
+    removeConversation(topicId) {
+        if (!this.conversations[topicId]) {
+            return
+        }
+        delete this.conversations[topicId]
+        const store = this.topicMessages[topicId]
+        if (store) {
+            store.clearMessages()
+        }
+    }
+
+    /**
      * Process incoming chat message
      * @param {Topic} topic
      * @param {ChatLog} logItem

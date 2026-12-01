@@ -60,14 +60,18 @@ export class Client extends Connection {
     }
 
     async _onRead(topicId, senderId, req) {
-        let topic = await this.getTopic(topicId)
-        if (!topic) {
-            // bad topic id
-            logger.warn('bad topic id', topicId, senderId, req)
+        // read marker synced from another device of mine
+        let conversation = await this.getConversation(topicId)
+        if (!conversation) {
+            logger.warn('conversation not found for read marker', topicId, senderId, req)
             return
         }
-        let conversation = await Conversation.fromTopic(topic).build(this)
         conversation.unread = 0
+        if (req.seq) {
+            conversation.lastReadSeq = req.seq
+            conversation.lastReadAt = req.createdAt || new Date()
+        }
+        this.store.updateConversation(conversation)
         this.onConversationUpdated(conversation)
     }
 
@@ -131,52 +135,78 @@ export class Client extends Connection {
 
         return await this.services.loginWithToken(username, token)
     }
-
-    async logout() {
-        await this.services.logout()
-    }
     /**
      * Start syncing conversation list
      * @param {Number} limit - maximum number of conversations to fetch per request
      * @param {String} category - optional category filter for conversations
+     * @returns {Promise} resolves when the sync completes
      */
     beginSyncConversations(limit, category) {
         let count = 0
 
-        let syncAt = this.store.lastSyncConversation
+        // incremental cursors, persisted in the store:
+        // - updatedAt: conversations updated after this time
+        // - lastRemovedAt: conversations removed after this time
+        const cursor = this.store.lastSyncConversation
+        let syncAt = cursor && cursor.updatedAt
+        let lastRemovedAt = cursor && cursor.lastRemovedAt
+
         for (let id in this.store.conversations) {
             this.onConversationUpdated(this.store.conversations[id])
         }
 
         let doSync = async () => {
-            let { items, updatedAt, hasMore } = await this.services.getChatList(syncAt, limit || 100, category)
-            if (!items) {
-                return
-            }
-            for (let idx = 0; idx < items.length; idx++) {
-                // Use server-side unreadCount if available, otherwise calculate locally
-                if (items[idx].unreadCount !== undefined) {
-                    items[idx].unread = items[idx].unreadCount
-                } else {
-                    const lastMessageSeq = items[idx].lastMessageSeq || items[idx].lastSeq
-                    let unread = lastMessageSeq - items[idx].lastReadSeq
-                    if (unread < 0) {
-                        unread = 0
+            let resp = await this.services.getChatList(syncAt, limit || 100, category, lastRemovedAt)
+            let { items, removed, hasMore } = resp
+            // the server returns the cursor as `lastUpdatedAt` (fall back to
+            // `updatedAt` for older servers)
+            const nextUpdatedAt = resp.lastUpdatedAt || resp.updatedAt
+            const nextLastRemovedAt = resp.lastRemovedAt || lastRemovedAt
+
+            // conversations soft-deleted on the server or on another device
+            if (removed && removed.length > 0) {
+                for (let idx = 0; idx < removed.length; idx++) {
+                    const topicId = typeof removed[idx] === 'string' ? removed[idx] : removed[idx]?.topicId
+                    if (!topicId) {
+                        continue
                     }
-                    items[idx].unread = unread
+                    this.store.removeConversation(topicId)
+                    this.onConversationRemoved(topicId)
                 }
-                let conversation = await Object.assign(new Conversation(), items[idx]).build(this);
-                this.store.updateConversation(conversation)
-                this.onConversationUpdated(conversation)
             }
-            count += items.length
-            syncAt = updatedAt
-            if (hasMore) {
+
+            if (items && items.length > 0) {
+                for (let idx = 0; idx < items.length; idx++) {
+                    // Use server-side unreadCount if available, otherwise calculate locally
+                    if (items[idx].unreadCount !== undefined) {
+                        items[idx].unread = items[idx].unreadCount
+                    } else {
+                        const lastMessageSeq = items[idx].lastMessageSeq || items[idx].lastSeq
+                        let unread = lastMessageSeq - items[idx].lastReadSeq
+                        if (unread < 0) {
+                            unread = 0
+                        }
+                        items[idx].unread = unread
+                    }
+                    let conversation = await Object.assign(new Conversation(), items[idx]).build(this);
+                    this.store.updateConversation(conversation)
+                    this.onConversationUpdated(conversation)
+                }
+                count += items.length
+            }
+
+            // advance the cursors
+            const cursorAdvanced = nextUpdatedAt && nextUpdatedAt !== syncAt
+            syncAt = nextUpdatedAt || syncAt
+            lastRemovedAt = nextLastRemovedAt
+            // stop if the server reports more pages but the cursor did not
+            // advance, otherwise the same page would be fetched forever
+            if (hasMore && cursorAdvanced) {
                 await doSync()
             }
         }
-        doSync().then(() => {
-            this.store.lastSyncConversation = syncAt
+        return doSync().then(() => {
+            this.store.lastSyncConversation = { updatedAt: syncAt, lastRemovedAt }
             logger.debug('sync conversations done count:', count)
         })
     }
@@ -234,7 +264,7 @@ export class Client extends Connection {
         }
         let conversation = await Conversation.fromTopic(topic).build(this)
         if (conversation.unread > 0) {
-            this.doRead(conversation.topicId).then()
+            this.doRead({ topicId: conversation.topicId, lastSeq: conversation.lastSeq }).then()
         }
         if (!conversation.name && !conversation.multiple) {
             conversation.name = user.displayName
@@ -250,7 +280,8 @@ export class Client extends Connection {
      */
     async removeConversation(topicId) {
         let resp = await this.services.removeChat(topicId)
-        this.onConversationRemoved({ topicId })
+        this.store.removeConversation(topicId)
+        this.onConversationRemoved(topicId)
         return resp
     }
 
@@ -269,7 +300,9 @@ export class Client extends Connection {
     async setConversationRead(conversation) {
         if (conversation.unread > 0) {
             conversation.unread = 0
-            await this.doRead({ topicId: conversation.topicId })
+            conversation.lastReadSeq = conversation.lastSeq || conversation.lastReadSeq
+            this.store.updateConversation(conversation)
+            await this.doRead({ topicId: conversation.topicId, lastSeq: conversation.lastSeq })
         }
     }
 

@@ -11,6 +11,9 @@ const REQUEST_TIMEOUT = 15 // 15 seconds
 const keepaliveInterval = 30 * 1000 // 30 seconds
 const pingTimeout = 10 * 1000 // 10 seconds to wait for pong
 const reconnectInterval = 5 * 1000 // 5 seconds
+// How many consecutive unanswered ping probes before the connection is
+// considered half-open and force-reconnected
+const MAX_PING_MISS = 2
 
 function createWebSocket(url) {
     if (typeof wx !== 'undefined') {
@@ -24,6 +27,9 @@ export class Connection extends Callback {
         super()
         this.newWebSocket = createWebSocket
         this.device = 'web'
+        // Overridable per instance (e.g. shorter intervals in tests)
+        this.keepaliveInterval = keepaliveInterval
+        this.pingTimeout = pingTimeout
         endpoint = endpoint || ''
         this.endpoint = endpoint.replace(/http/, 'ws')
         this.start()
@@ -62,6 +68,8 @@ export class Connection extends Callback {
         this.keepalive = null
         this.pingTimer = null
         this.reconnect = null
+        this.pendingPing = false // a ping probe is in flight, awaiting the pong
+        this.pingMiss = 0 // consecutive unanswered ping probes
         this.status = 'disconnected'
         this.waiting = []
         this.pending = []
@@ -85,6 +93,64 @@ export class Connection extends Callback {
             clearInterval(this.reconnect)
             this.reconnect = null
         }
+        this.pendingPing = false
+        this.pingMiss = 0
+    }
+
+    /**
+     * Reset the in-flight ping probe state (on pong, reconnect or shutdown)
+     */
+    _clearPingState() {
+        this.pendingPing = false
+        this.pingMiss = 0
+        if (this.pingTimer) {
+            clearTimeout(this.pingTimer)
+            this.pingTimer = null
+        }
+    }
+
+    /**
+     * Send a ping probe. If the previous probe went unanswered, the timeout
+     * chain has already handled the retry/reconnect decision.
+     */
+    _sendPingProbe() {
+        if (this.status !== 'connected' || !this.running) {
+            return
+        }
+        if (this.pendingPing) {
+            return // a probe is already in flight, wait for its timeout
+        }
+        this.pendingPing = true
+        this.ws.send(JSON.stringify({
+            type: 'ping',
+            content: { type: 'ping', text: new Date().toString() },
+        }))
+        this.pingTimer = setTimeout(() => this._onPingTimeout(), this.pingTimeout)
+    }
+
+    /**
+     * The pending ping probe was not answered within the timeout window.
+     * After MAX_PING_MISS consecutive misses the connection is considered
+     * half-open and gets force-closed to trigger a reconnect.
+     */
+    _onPingTimeout() {
+        this.pingTimer = null
+        if (!this.pendingPing || this.status !== 'connected') {
+            return
+        }
+        this.pingMiss++
+        if (this.pingMiss >= MAX_PING_MISS) {
+            logger.warn('ping timeout, no response received, reconnecting')
+            this.onPingFailed('timeout')
+            this._clearPingState()
+            // _onClose drives the actual reconnection
+            this.ws.close()
+            return
+        }
+        logger.warn('ping missed once, probing again')
+        // allow the re-probe: _sendPingProbe skips while a probe is pending
+        this.pendingPing = false
+        this._sendPingProbe()
     }
 
     tryReconnect() {
@@ -140,6 +206,8 @@ export class Connection extends Callback {
 
     _onOpen() {
         this.status = 'connected'
+        // clear any stale probe state from the previous connection
+        this._clearPingState()
         this.onConnected()
 
         let pending = this.pending.splice(0, this.pending.length)
@@ -156,48 +224,49 @@ export class Connection extends Callback {
                 this.keepalive = null
                 return
             }
-            const ping = { type: 'ping', content: { text: new Date().toString() } }
-            this.ws.send(JSON.stringify(ping))
-            if (this.pingTimer) {
-                clearTimeout(this.pingTimer)
-            }
-            this.pingTimer = setTimeout(() => {
-                this.pingTimer = null
-                logger.warn('ping timeout, no response received')
-                this.onPingFailed('timeout')
-            }, pingTimeout)
-        }, keepaliveInterval)
+            this._sendPingProbe()
+        }, this.keepaliveInterval)
     }
 
     _onClose(event) {
         this.status = 'disconnected'
+        this._clearPingState()
+        if (this.keepalive) {
+            clearInterval(this.keepalive)
+            this.keepalive = null
+        }
         logger.warn('websocket close', event.code, event.reason)
         this.onNetBroken(event.reason)
     }
 
     _onError(event) {
         this.status = 'disconnected'
+        this._clearPingState()
+        if (this.keepalive) {
+            clearInterval(this.keepalive)
+            this.keepalive = null
+        }
         logger.warn('websocket error', event)
         this.onNetBroken('error')
     }
 
     _onMessage(event) {
-        if (this.pingTimer) {
-            clearTimeout(this.pingTimer)
-            this.pingTimer = null
-        }
-        if (event.type === 'ping') {
-            this.ws.send(JSON.stringify({ type: 'pong' }))
-            return
-        }
-        logger.debug('incoming', event.type, event.data)
-
         if (!event.data)
             return
 
         let req = JSON.parse(event.data)
         req = Object.assign(new ChatRequest(), req)
         req.receivedAt = new Date()
+
+        // pong: the server echoes our ping probe back as a resp with the same
+        // content type. Handle it here so it never reaches _onResponse.
+        if (req.type === 'resp' && req.content && req.content.type === 'ping') {
+            this._clearPingState()
+            return
+        }
+
+        logger.debug('incoming', req.type, event.data)
+
         // Call the subclass's handler function
         this._handleRequest(req).then((code) => {
             if (req.chatId && req.type !== 'resp') {
@@ -515,7 +584,7 @@ export class Connection extends Callback {
             chatId: randText(CHAT_ID_LENGTH),
             topicId,
             content: {
-                type: 'file',
+                type: 'location',
                 text: `${latitude},${longitude}`,
                 placeholder: address,
                 mentions,

@@ -10,6 +10,40 @@ describe('Connection states', function () {
         })).toBe(true)
     })
 
+    it('keepalive probes keep the connection alive', async () => {
+        var guido = await authClient('guido', 'guido:demo', true)
+        // restart the connection with short intervals so several probe/pong
+        // cycles fit into this test
+        guido.ws.close()
+        expect(await waitUntil(() => guido.status === 'disconnected', 3000)).toBe(true)
+        guido.keepaliveInterval = 150
+        guido.pingTimeout = 100
+        await guido.connect()
+        expect(await waitUntil(() => guido.status === 'connected', 3000)).toBe(true)
+
+        let pingCount = 0
+        const ws = guido.ws
+        const origSend = ws.send.bind(ws)
+        ws.send = (data) => {
+            try {
+                if (JSON.parse(data).type === 'ping') pingCount++
+            } catch (e) { /* ignore non-json frames */ }
+            return origSend(data)
+        }
+
+        // run through several probe cycles against the real server: the pongs
+        // must keep the connection alive without any ping failure
+        let pingFailed = 0
+        guido.onPingFailed = () => pingFailed++
+        await new Promise((resolve) => setTimeout(resolve, 800))
+
+        expect(pingCount).toBeGreaterThanOrEqual(2)
+        expect(guido.status).toBe('connected')
+        expect(guido.pingMiss).toBe(0)
+        expect(pingFailed).toBe(0)
+        guido.shutdown()
+    }, 15000)
+
     it('send text message', async () => {
         var guido = await authClient('guido', 'guido:demo', true)
         var vitalik = await authClient('vitalik', 'vitalik:demo', true)
